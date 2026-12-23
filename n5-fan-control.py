@@ -27,6 +27,7 @@ import math
 import os
 import signal
 import socket
+import statistics
 import sys
 import time
 from urllib.parse import quote, unquote
@@ -72,6 +73,15 @@ WARNING_RANGE = (50, 100)
 TREND_READINGS = 5
 PREDICT_AHEAD = 30
 TREND_CONFIDENCE = 2
+
+# On 23 December 2026 a write burst raised a 990 EVO sensor 11 C in 2 s. The drives
+# cooled in seconds, but stepping down from full took about 30 s. Compare two readings
+# with the median before the rise to allow for 1 to 2 C of idle jitter on the 990 PRO
+# and the first hot readings. After two minutes treat the load as sustained.
+SPIKE_RISE = 10         # percentage points in one interval
+RETURN_TOLERANCE = 1    # C
+RETURN_READINGS = 2
+SPIKE_MAX = 120         # seconds
 
 # (input C, duty %) points, linear between, clamped at both ends. The SSD fan's input is the
 # margin to the warning temperature (smaller is hotter); the CPU fan's is its temperature.
@@ -305,6 +315,27 @@ def next_duty(current, target):
     return max(target, current - MAX_STEP_DOWN)
 
 
+def ssd_returned(fans, summary, target, now):
+    """Use actual margins to detect a return, leaving prediction in the curve target."""
+    raw = min(s["warning"] - s["hottest"] for s in summary.values())
+    if fans.baseline is None:
+        if len(fans.margins) == TREND_READINGS and target - fans.duty["ssd"] >= SPIKE_RISE:
+            fans.baseline = statistics.median(fans.margins)
+            fans.spike_since = now
+        else:
+            fans.margins.append(raw)
+            return False
+    fans.returned = fans.returned + 1 if raw >= fans.baseline - RETURN_TOLERANCE else 0
+    returned = fans.returned >= RETURN_READINGS
+    if not returned:
+        if now - fans.spike_since < SPIKE_MAX:
+            return False
+        fans.margins.clear()
+    fans.baseline = None
+    fans.returned = 0
+    return returned
+
+
 def to_pwm(percent):
     return max(0, min(255, round(percent * 255 / 100)))
 
@@ -323,10 +354,17 @@ class Fans:
         self.unusable = None # why the record file cannot be used, until remap replaces it
         self.problem = None  # the missing drives or files (or unusable record) remap is timing
         self.problem_since = None
-        self.history = {}    # (drive, sensor): recent (time, C) readings, cleared after a fault
+        self.reset_readings()
         self.duty = {name: None for name in FANS}
         self.running = {name: "off_below" not in spec for name, spec in FANS.items()}
         self.kicked = {name: False for name in FANS}
+
+    def reset_readings(self):
+        self.history = {}    # (drive, sensor): recent (time, C) readings
+        self.margins = collections.deque(maxlen=TREND_READINGS)
+        self.baseline = None
+        self.spike_since = None
+        self.returned = 0
 
     def take_over(self):
         # Entering manual mode sets full speed first (driver behaviour).
@@ -340,6 +378,7 @@ class Fans:
         self.duty[name] = percent
 
     def full(self):
+        self.reset_readings()               # neither a trend nor a spike spans a fault
         for name, spec in FANS.items():
             self.kicked[name] = False        # recovery then falls slowly from full
             for ch in spec["channels"]:      # each channel on its own: one failure must not skip the rest
@@ -454,13 +493,14 @@ def tick(fans, now=None):
         targets = {name: target_for(fans, name, sources[name]) for name in FANS}
     except (OSError, ValueError, RuntimeError) as e:
         log(f"sensor problem, fans to full: {e}")
-        fans.history.clear()                 # a trend never spans a fault
         fans.full()
         return None
     reason = {"ssd": f"margin {sources['ssd']:.0f} C to warning, {limiting} {summary[limiting]['sensor']}",
               "cpu": f"{cpu:.0f} C"}
     for name, target in targets.items():
         new = next_duty(fans.duty[name], target)
+        if name == "ssd" and ssd_returned(fans, summary, target, now):
+            new = target
         kick = FANS[name].get("kick")
         if kick and target > 0 and not fans.duty[name]:
             new = max(target, kick)          # starting from off: one interval at kick speed

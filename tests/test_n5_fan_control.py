@@ -212,6 +212,132 @@ def test_falling_trend_never_lowers_the_duty_faster_than_max_step_down():
         assert fans.duty["ssd"] == fanctl.curve(points, 82 - (58 - 0.5 * i)), "a fall is never predicted ahead"
 
 
+def ssd_tick(root, fans, now, temp):
+    set_temp(root, "nvme0", "temp2", temp)
+    return fanctl.tick(fans, now=now)
+
+
+def test_ssd_return_needs_two_consecutive_readings_and_leaves_cpu_alone():
+    root, ec = make_sysfs(nvme=((45, 52),), warning=82, cpu=88)
+    fans = fanctl.Fans()
+    for i, temp in enumerate((52, 54, 52, 53, 52, 56)):  # exactly 35 to 45%
+        ssd_tick(root, fans, i * 2, temp)
+    assert pwm(ec, 2) == fanctl.to_pwm(45)
+    assert fans.baseline == 30
+    ssd_tick(root, fans, 12, 53)
+    assert pwm(ec, 2) == fanctl.to_pwm(41)
+    ssd_tick(root, fans, 14, 75)
+    assert pwm(ec, 2) == 255 and fans.baseline == 30
+    (root / "class/hwmon/hwmon0/temp1_input").write_text("45000\n")
+    for now, temp, duty in ((16, 54, 96), (18, 53, 92), (20, 54, 88), (22, 53, 84), (24, 53, 38)):
+        ssd_tick(root, fans, now, temp)
+        assert pwm(ec, 2) == fanctl.to_pwm(duty), now
+        assert pwm(ec, 1) == pwm(ec, 4) == fanctl.to_pwm(100 - 4 * ((now - 14) // 2))
+    assert fans.baseline is None
+
+
+def test_ssd_back_to_back_spikes_both_return_to_curve():
+    root, ec = make_sysfs(nvme=((45, 52),), warning=82)
+    fans = fanctl.Fans()
+    for i, temp in enumerate([52] * 5 + [75, 75, 75, 52, 52] * 2):
+        ssd_tick(root, fans, 2 * i, temp)
+        if i in (9, 14):
+            assert pwm(ec, 2) == ssd_pwm(30), (i, fans.duty["ssd"])
+        if i in (5, 9):
+            assert list(fans.margins) == [30] * 5
+
+
+def test_ssd_return_at_expiry():
+    root, ec = make_sysfs(nvme=((45, 52),), warning=82)
+    fans = fanctl.Fans()
+    for i, temp in enumerate([52] * 5 + [75] * 59 + [52, 52]):
+        ssd_tick(root, fans, 2 * i, temp)
+        if i == 64:
+            assert fans.baseline == 30  # 118 s since the first rise
+    assert pwm(ec, 2) == ssd_pwm(30), fans.duty["ssd"]
+    assert fans.baseline is None
+
+
+def test_ssd_spike_expires_and_a_later_rise_uses_recent_margins():
+    root, ec = make_sysfs(nvme=((45, 52),), warning=82)
+    fans = fanctl.Fans()
+    for i, temp in enumerate([52] * 5 + [75] * 60 + [58]):
+        ssd_tick(root, fans, 2 * i, temp)
+    assert pwm(ec, 2) == fanctl.to_pwm(96)
+    assert fans.baseline is None
+    assert not fans.margins
+    for i, temp in enumerate([58] * 5 + [75]):
+        ssd_tick(root, fans, 132 + 2 * i, temp)
+    assert fans.baseline == 24
+
+
+def test_ssd_idle_jitter():
+    root, ec = make_sysfs(nvme=((45, 52),), warning=82)
+    fans = fanctl.Fans()
+    for i, temp in enumerate((52, 54, 53, 55, 53, 55, 54, 52)):
+        target = ssd_tick(root, fans, 2 * i, temp)["ssd"]
+        assert pwm(ec, 2) >= fanctl.to_pwm(target)
+        assert fans.baseline is None
+
+    # Even within the idle range, a rising trend can meet the 10 point trigger.
+    fans = fanctl.Fans()
+    for i, temp in enumerate((52, 52, 52, 52, 53, 55)):
+        ssd_tick(root, fans, 2 * i, temp)
+    assert pwm(ec, 2) == fanctl.to_pwm(50) and fans.baseline == 30
+
+
+def test_ssd_short_startup_history_does_not_arm_return():
+    root, ec = make_sysfs(nvme=((45, 52),), warning=82)
+    fans = fanctl.Fans()
+    for i, temp in enumerate((52, 52, 52, 52, 75, 52, 52)):
+        ssd_tick(root, fans, 2 * i, temp)
+    assert pwm(ec, 2) == fanctl.to_pwm(92)
+
+
+def test_ssd_fault_or_full_forgets_spike():
+    for fault in (True, False):
+        root, ec = make_sysfs(nvme=((45, 52),), warning=82)
+        fans = fanctl.Fans()
+        for i, temp in enumerate([52] * 5 + [75, 52]):
+            ssd_tick(root, fans, 2 * i, temp)
+        if fault:
+            assert ssd_tick(root, fans, 14, 0) is None
+        else:
+            fans.full()
+        assert full(ec)
+        assert fans.baseline is None and not fans.returned and not fans.margins
+        for now, duty in ((16, 96), (18, 92)):
+            ssd_tick(root, fans, now, 52)
+            assert pwm(ec, 2) == fanctl.to_pwm(duty)
+
+
+def test_ssd_return_keeps_prediction_for_another_heating_drive():
+    root, ec = make_sysfs(nvme=((45, 52), (38, 42)), warning=(82, 85))
+    fans = fanctl.Fans()
+    for i, temp in enumerate([52] * 5 + [75, 75, 75, 52, 52]):
+        set_temp(root, "nvme1", "temp2", 42 + max(0, i - 5))
+        ssd_tick(root, fans, 2 * i, temp)
+    assert pwm(ec, 2) == ssd_pwm(85 - (46 + 15))  # 0.5 C/s for 30 s
+
+
+def test_measured_ssd_spike():
+    # Internal sensors, 23 December 2026. Sample the one-second trace every two seconds.
+    pro = [51, 52, 52, 55, 56, 58, 58, 59, 59, 60, 58, 56, 54, 53, 54, 53, 53]
+    evo = [42, 42, 43, 51, 54, 54, 55, 56, 57, 57, 49, 45, 44, 44, 44, 44, 42]
+    other = [51, 51, 49, 56, 58, 59, 60, 60, 61, 61, 53, 51, 51, 51, 50, 52, 49]
+    root, ec = make_sysfs(nvme=((45, 53), (38, 42), (45, 51)), warning=(82, 85, 85))
+    fans = fanctl.Fans()
+    for now in range(-10, 0, 2):
+        fanctl.tick(fans, now=now)
+    duties = []
+    for now in range(0, len(pro), 2):
+        for drive, readings in enumerate((pro, evo, other)):
+            set_temp(root, f"nvme{drive}", "temp2", readings[now])
+        fanctl.tick(fans, now=now)
+        duties.append(pwm(ec, 2))
+    assert duties[4:] == [255, fanctl.to_pwm(96), fanctl.to_pwm(92), ssd_pwm(28), ssd_pwm(29)], duties
+
+
 def test_hottest_sensor_not_the_composite_sets_the_duty():
     root, ec = make_sysfs(nvme=((55, 66, 58), (60,)), warning=82)
     fanctl.tick(fanctl.Fans(), now=0)

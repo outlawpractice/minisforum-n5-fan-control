@@ -38,7 +38,7 @@ The CPU fan has no speed sensor, and a listening test could not tell whether `pw
 | CPU | `k10temp` Tctl | off below 55°C; 55 to 25%, 70 to 55%, 80 to 80%, 88 to 100%; off again at 50°C or below |
 
 - Linear between points and clamped at the ends, updated every 2 seconds.
-- Speeds rise at once and fall by at most 4% per update.
+- Speeds rise at once and normally fall by at most 4 percentage points per update. The SSD fan can return straight to the curve after a short spike.
 - The CPU fan has no minimum speed: it is loud even at 25%, so it stays off until the CPU needs it. When it starts from off, it runs at 60% for one update so it spins up reliably.
 - SSD fan speed by duty on our unit: 100% about 4,850 rpm, 70% about 3,930 rpm, 40% about 2,790 rpm.
 
@@ -54,9 +54,13 @@ While a sensor is rising, the margin is taken from where it is heading rather th
 
 - The service keeps each sensor's last 5 readings and fits a straight line to them (least squares).
 - It subtracts two standard errors from the line's slope, so a noisy run of readings counts only as far as it supports a rise. Without this, Sensor 1 of our idle 990 EVOs, which jumps up to 5°C between readings, looked like a rise of up to 12.7°C over the next 30 seconds; with it, at most 3.4°C.
-- If the slope is still positive, the sensor counts as its latest reading plus that slope over the next 30 seconds. A falling trend is never projected: the latest reading counts, and the fan slows at the normal 4% per update.
+- If the slope is still positive, the sensor counts as its latest reading plus that slope over the next 30 seconds. For a flat or falling trend, only the latest reading counts.
 
-The 30 seconds come from our measurements: when sustained reads start, the 990 PRO's composite climbs at up to 0.5°C per second, and a faster SSD fan shows on the drive 10 to 15 seconds later. Replaying the composite readings of four 15-minute stress runs, the prediction reached 85% duty 1.5 to 7 minutes earlier than the readings alone. A short burst of I/O can also lift the fan for about half a minute: once in about 12 minutes of observation at idle, a 990 PRO sensor rose 7°C in 4 seconds and the prediction asked for 83%.
+The 30 seconds come from our measurements: when sustained reads start, the 990 PRO's composite climbs at up to 0.5°C per second, and a faster SSD fan shows on the drive 10 to 15 seconds later. Replaying the composite readings of four 15-minute stress runs, the prediction reached 85% duty 1.5 to 7 minutes earlier than the readings alone. A short burst of I/O can also raise the fan speed. Once in about 12 minutes of observation at idle, a 990 PRO sensor rose 7°C in 4 seconds and the prediction asked for 83%.
+
+When SSD duty rises by at least 10 percentage points in one update, the service takes the median of the last five recorded margins. Each margin is the smallest across all drives, using actual readings without prediction. The service needs all five readings. It stops recording margins on the update that starts the spike. Further rises keep the original baseline and timer.
+
+If the smallest actual margin is at least the baseline minus 1°C for two updates in a row, the fan goes straight to the current curve target, including any prediction. This also applies if the second reading comes at 120 seconds. The service then forgets the baseline and keeps the five pre-spike margins. If the return is incomplete at 120 seconds, the baseline expires, the service clears the recorded margins and the normal fall limit stays in effect.
 
 The service logs every SSD fan change of 10% or more with the margin and the sensor behind it, for example `ssd fan 35 -> 83% (margin 13 C to warning, nvme2 temp3)`.
 
@@ -69,7 +73,7 @@ All three controlled channels go to full speed when:
 - an internal NVMe drive has no temperature sensor, or an internal drive the service has seen before is missing, or one of its temperature or limit files (`temp*_input`, `temp1_max`, `temp1_crit`) is, including after a restart or a reboot. The list of drives and their files is kept in `/var/lib/n5-fan-control/nvme-drives`, one line per drive, by serial number: the kernel can give the drives different names (`nvme0`, `nvme1`) at every boot, so a new name is not a missing drive. Full speed also holds while that list cannot be written, and while an internal drive reports no serial number or the same one as another drive. A file counts once a complete listing of the drives has seen it, so a drive that first appears without `temp1_max` gets the 70°C default. A missing drive or file holds full speed for 5 minutes (see below);
 - the service stops, crashes, or stops responding for 20 seconds (systemd watchdog; `ExecStopPost` runs `n5-fan-control --failsafe`).
 
-The service also refuses to start unless its three channels are writable. After a sensor problem clears, speeds fall from full at the normal 4% per update, and trends start again from new readings. Optional parts do not affect fan control: an unreadable SSD fan speed is left out of the metrics, and a failed metrics write is logged.
+The service also refuses to start unless its three channels are writable. A sensor fault clears the trends, recorded margins and spike baseline. After recovery, speeds fall from full by at most 4 percentage points per update. Optional parts do not affect fan control: an unreadable SSD fan speed is left out of the metrics, and a failed metrics write is logged.
 
 A drive that overheats can stop responding and come back once it has cooled, so a missing drive or file first holds the fans at full speed. If the same drives and files are still missing after 5 minutes, the service treats it as a change of hardware (a drive removed, moved to a USB4 enclosure, or replaced; a replacement has a new serial number) rather than an overheated drive. It records the internal drives present instead, logs which drives or files it dropped, and the fans follow the drives present again. Any further change in what is missing starts the 5 minutes again. A list that cannot tell the drives apart, such as the list by kernel name that earlier versions kept, is replaced the same way after 5 minutes at full speed.
 
